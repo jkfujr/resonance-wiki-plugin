@@ -1,9 +1,9 @@
 {
   "manifest_version": 2,
   "id": "jkfujr.resonance-wiki-plugin",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "name": "雷索纳斯WIKI查询插件",
-  "description": "为麦麦提供雷索纳斯BWIKI查询：根据群友提问自动检索角色、配队、装备等攻略内容并返回，让 LLM 基于 wiki 攻略作答。",
+  "description": "为麦麦提供雷索纳斯BWIKI查询：根据群友提问自动检索角色、配队、装备等攻略内容并返回。支持 B站Cookie 降风控与本地配队索引。",
   "author": {
     "name": "jk",
     "url": "https://github.com/jkfujr"

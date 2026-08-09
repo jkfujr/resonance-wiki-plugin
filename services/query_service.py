@@ -11,6 +11,7 @@ import time
 from typing import Protocol
 
 from ..client import ResonanceWikiClient, WikiApiError
+from ..indexer import TeamIndex, TeamInfo
 from ..models import WikiCandidate, WikiLookupResult, WikiPageContent
 
 
@@ -143,11 +144,13 @@ class ResonanceQueryService:
         prefer_exact_title: bool = True,
         cache_ttl_seconds: int = 0,
         max_chars: int = 3500,
+        team_index: TeamIndex | None = None,
     ) -> None:
         self.client = client
         self.prefer_exact_title = prefer_exact_title
         self.cache_ttl_seconds = cache_ttl_seconds
         self.max_chars = max_chars
+        self.team_index = team_index
         self._cache: dict[tuple[str, str, int], tuple[float, WikiLookupResult]] = {}
 
     # ===== 缓存 =====
@@ -236,6 +239,93 @@ class ResonanceQueryService:
                 break
         return contexts
 
+    # ===== 本地索引查询 =====
+
+    def _canonical_character(self, query: str) -> str | None:
+        """把查询词归一化为角色索引中的标准名（用于同音字/异体字）。
+
+        如"达斯汀"→"达斯廷"（编辑距离1）；"星花"包含匹配等。
+        仅用于配队意图下扩大索引命中，不影响原查询词。
+        """
+
+        if not self.team_index or not self.team_index.characters:
+            return None
+        q = query.strip()
+        if not q:
+            return None
+        if q in self.team_index.characters:
+            return q
+        for name in self.team_index.characters:
+            if not name:
+                continue
+            # 同长度单字差异（达斯汀/达斯廷）
+            if len(name) == len(q) and len(q) >= 2:
+                diff = sum(a != b for a, b in zip(name, q))
+                if diff == 1:
+                    return name
+            # 包含关系（查询词是标准名的一部分，或反之）
+            if len(name) >= 2 and len(q) >= 2 and (name in q or q in name):
+                return name
+        return None
+
+    def _match_teams_by(self, query: str, alt_query: str | None = None) -> tuple[TeamInfo | None, list[TeamInfo]]:
+        if not self.team_index or not self.team_index.teams:
+            return None, []
+        q = query.strip()
+        if not q:
+            return None, []
+        # 同时匹配原词与归一化词（如 达斯汀/达斯廷）
+        names: set[str] = {q}
+        if alt_query and alt_query.strip():
+            names.add(alt_query.strip())
+
+        scored: list[tuple[int, TeamInfo]] = []
+        for team in self.team_index.teams:
+            score = 0
+            if team.name in names:
+                score += 6
+            if any(n and team.name.startswith(n) for n in names):
+                score += 4
+            elif any(n and n in team.name for n in names):
+                score += 3
+            if any(n and (n in m or m in n) for n in names for m in team.members):
+                score += 1
+            if score > 0:
+                scored.append((score, team))
+
+        if not scored:
+            return None, []
+        scored.sort(key=lambda item: (-item[0], item[1].name))
+        return scored[0][1], [team for _, team in scored[1:]]
+
+    def _search_team_index(self, query: str) -> tuple[TeamInfo | None, list[TeamInfo]]:
+        """在本地索引中查找与查询词相关的队伍。
+
+        返回 (最匹配队伍, 其他匹配队伍)。匹配规则：
+        - 队名精确命中 / 以查询词开头（如"多萝西-基础配队"）
+        - 队名包含查询词
+        - 乘员列表包含查询词（如"达斯汀"命中他是乘员的队伍）
+        - 原词未命中时用角色索引做同音/异体字归一后重试
+        """
+
+        best, others = self._match_teams_by(query)
+        if best is not None:
+            return best, others
+        canon = self._canonical_character(query)
+        if canon and canon != query:
+            return self._match_teams_by(canon, alt_query=query)
+        return None, []
+
+    @staticmethod
+    def _team_to_candidate(team: TeamInfo, article_base_url: str) -> WikiCandidate:
+        members_desc = "、".join(team.members[:8])
+        desc = f"分区:{team.section or '未分区'} 乘员:{members_desc}"
+        if team.url.startswith("http"):
+            url = team.url
+        else:
+            url = f"{article_base_url}{team.url.lstrip('/')}"
+        return WikiCandidate(title=team.name, url=url, description=desc)
+
     # ===== 搜索 =====
 
     async def _lookup_candidates(self, query: str, max_candidates: int) -> list[WikiCandidate]:
@@ -270,6 +360,44 @@ class ResonanceQueryService:
         cached = self._read_cache(raw_query, mode, max_candidates)
         if cached is not None:
             return cached
+
+        # ── 本地索引优先（仅配队意图：角色 → 可配队队伍反查）──
+        # 非配队意图（"XX是谁/介绍"）走 API，精确匹配角色页
+        if mode == "summary" and prefer_team and self.team_index:
+            best_team, other_teams = self._search_team_index(normalized_query)
+            if best_team is not None:
+                article_base = str(getattr(self.client, "article_base_url", ""))
+                page: WikiPageContent | None = None
+                try:
+                    page = await self.client.fetch_page_content(best_team.page_title)
+                except (WikiApiError, TimeoutError):
+                    page = None
+                # 正文过短（空模板页）时，按相关性顺序换下一个队伍
+                if page is None or len(page.text) < 100:
+                    for team in other_teams:
+                        try:
+                            candidate_page = await self.client.fetch_page_content(team.page_title)
+                        except (WikiApiError, TimeoutError):
+                            candidate_page = None
+                        if candidate_page is not None and len(candidate_page.text) >= 100:
+                            page = candidate_page
+                            best_team = team
+                            break
+                if page is not None and len(page.text) >= 100:
+                    candidates = [self._team_to_candidate(t, article_base) for t in other_teams[:4]]
+                    result = WikiLookupResult(status="ok", page=page, candidates=candidates)
+                    self._write_cache(raw_query, mode, max_candidates, result)
+                    return result
+                # 正文获取失败：至少返回本地索引命中的队伍列表
+                all_teams = [best_team] + other_teams
+                candidates = [self._team_to_candidate(t, article_base) for t in all_teams[:max_candidates]]
+                result = WikiLookupResult(
+                    status="ambiguous",
+                    candidates=candidates,
+                    message="本地索引命中以下配队攻略：",
+                )
+                self._write_cache(raw_query, mode, max_candidates, result)
+                return result
 
         try:
             candidates = await self._lookup_candidates(normalized_query, max_candidates)

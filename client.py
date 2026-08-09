@@ -240,7 +240,13 @@ def parse_generator_search_payload(payload: dict[str, Any]) -> list[WikiCandidat
 
 
 class ResonanceWikiClient:
-    """雷索纳斯 BWIKI MediaWiki Action API 客户端。"""
+    """雷索纳斯 BWIKI MediaWiki Action API 客户端。
+
+    风控注意（实测 2026-08）：
+    - 列表类端点（categorymembers）对裸 UA 高频请求会返回验证码页
+    - 带 B 站 Cookie（SESSDATA 等）后连续请求显著稳定
+    - 统一带上 Referer + 完整浏览器 UA
+    """
 
     def __init__(
         self,
@@ -248,14 +254,24 @@ class ResonanceWikiClient:
         article_base_url: str,
         user_agent: str,
         timeout_seconds: int = 10,
+        cookie_string: str = "",
+        referer: str | None = None,
     ) -> None:
         self.base_url = base_url
         self.article_base_url = article_base_url
         self.user_agent = user_agent
         self.timeout_seconds = timeout_seconds
+        self.cookie_string = (cookie_string or "").strip()
+        self.referer = referer or article_base_url
 
     def _build_headers(self) -> dict[str, str]:
-        return {"User-Agent": self.user_agent}
+        headers = {
+            "User-Agent": self.user_agent,
+            "Referer": self.referer,
+        }
+        if self.cookie_string:
+            headers["Cookie"] = self.cookie_string
+        return headers
 
     async def _request_json(self, params: dict[str, str]) -> Any:
         timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
@@ -375,3 +391,53 @@ class ResonanceWikiClient:
             pass
 
         raise WikiApiError(f"无法获取页面内容: {title}")
+
+    async def fetch_rendered_html(self, title: str) -> str:
+        """获取页面渲染后 HTML（action=parse，不清洗），供索引构建使用。"""
+
+        payload = await self._request_json(
+            {
+                "action": "parse",
+                "page": title,
+                "prop": "text",
+                "format": "json",
+                "formatversion": "2",
+            }
+        )
+        raw_html = payload.get("parse", {}).get("text")
+        if isinstance(raw_html, dict):
+            raw_html = raw_html.get("*", "")
+        if not isinstance(raw_html, str) or not raw_html.strip():
+            raise WikiApiError(f"parse 返回空内容: {title}")
+        return raw_html
+
+    async def fetch_category_members(self, category: str, limit: int = 500) -> list[str]:
+        """拉取分类下全部页面标题（categorymembers）。
+
+        该端点对裸 UA 高频请求会触发风控，务必配合 Cookie + Referer 使用。
+        """
+
+        titles: list[str] = []
+        cmtitle = category if category.startswith("Category:") else f"Category:{category}"
+        params: dict[str, str] = {
+            "action": "query",
+            "list": "categorymembers",
+            "cmtitle": cmtitle,
+            "cmlimit": str(limit),
+            "format": "json",
+            "formatversion": "2",
+        }
+        while True:
+            payload = await self._request_json(params)
+            members = payload.get("query", {}).get("categorymembers", [])
+            for member in members:
+                title = str(member.get("title", "")).strip()
+                if title:
+                    titles.append(title)
+            cont = payload.get("continue")
+            if not cont:
+                break
+            for key, value in cont.items():
+                if key != "continue":
+                    params[key] = str(value)
+        return titles

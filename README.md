@@ -9,13 +9,15 @@
 
 ## 功能特性
 
-- 基于雷索纳斯BWIKI MediaWiki Action API 查询（opensearch + parse）
-- 问句归一化：`多萝西怎么配队` → `多萝西`
-- 主词条判定：命中角色/配队页时返回**正文摘要**，附带相关语境候选
-- 无法确定主词条时返回候选列表，供 LLM 追问
-- HTML → 纯文本清洗：去除 BWIKI 页头页脚噪音，保留评分表等结构化信息
-- TTL 内存缓存，降低 BWIKI API 压力
-- 全程只读，不触发 BWIKI 风控列表端点
+- 基于雷索纳斯BWIKI MediaWiki Action API 查询（opensearch + 全文搜索回退）
+- **本地配队索引**：从"配队攻略"聚合页提取全部队伍卡片（队名/分区/乘员），
+  角色 → 可配队队伍反向查询；支持同音/异体字归一（"达斯汀"→"达斯廷"）
+- 问句归一化与配队意图识别：`多萝西怎么配队` → 命中全部相关配队页
+- 主词条判定：命中时返回**正文摘要** + 相关队伍列表（含分区/乘员）
+- B 站 Cookie 支持：配置后显著降低 BWIKI 风控（实测高频 10 连请求 0 失败 vs 裸 UA 6/10 被风控）
+- HTML → 纯文本清洗：去除页头页脚噪音，保留评分表等结构化信息
+- TTL 缓存 + 本地索引持久化（data/team_index.json）
+- WebUI 首页状态卡片 + 完整设置菜单（config_model 自动生成表单）
 
 ## 目录结构
 
@@ -53,13 +55,13 @@ git clone https://github.com/jkfujr/resonance-wiki-plugin.git
 
 ## 配置说明
 
-插件配置会在 MaiBot 重启时根据 `config_schema` 自动生成 `config.toml`
-（位于插件目录下），按需编辑即可。
+插件配置会在 MaiBot 重启时根据 `config_model` 自动生成 `config.toml`，
+并在 WebUI 插件设置页（设置菜单）显示为分组表单，可直接编辑。
 
 ```toml
 [plugin]
 enabled = true
-config_version = "1.0.0"
+config_version = "1.1.0"
 
 [network]
 timeout_seconds = 10
@@ -67,13 +69,21 @@ timeout_seconds = 10
 [api]
 base_url = "https://wiki.biligame.com/resonance/api.php"
 article_base_url = "https://wiki.biligame.com/resonance/"
-user_agent = "MaiBot-ResonanceWikiPlugin/1.0.0 (+https://github.com/jkfujr/resonance-wiki-plugin)"
+user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"
+referer = "https://wiki.biligame.com/resonance/"
+
+[auth]
+cookie_string = ""   # B站 Cookie（SESSDATA=...; bili_jct=...; DedeUserID=...），强烈建议配置以降低风控
 
 [search]
 fallback_opensearch = true
 
 [cache]
 ttl_seconds = 600
+
+[index]
+enabled = true       # 本地配队索引
+refresh_hours = 24   # 刷新间隔
 
 [result]
 max_candidates = 5
@@ -82,6 +92,10 @@ max_chars = 3500
 [tool]
 prefer_exact_title = true
 ```
+
+> Cookie 获取：浏览器登录 bilibili.com 后，F12 → Application → Cookies，
+> 复制 SESSDATA、bili_jct、DedeUserID 等完整 Cookie 串填入。留空则匿名访问
+> （功能可用，但高频请求可能触发 BWIKI 验证码风控）。
 
 ## Tool 说明
 

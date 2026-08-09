@@ -33,15 +33,21 @@ Tool 自动去雷索纳斯BWIKI（https://wiki.biligame.com/resonance/）检索�
 | 能力 | 端点 | 状态 | 说明 |
 |------|------|------|------|
 | 站点搜索 | `action=opensearch` | ✅ 可用 | 搜"多萝西"返回全部相关配队页 |
+| 全文搜索 | `generator=search` | ✅ 可用 | 可命中标题中间词（如"达斯汀"） |
 | 内容获取 | `action=parse` | ✅ 可用 | 渲染后 HTML，模板/语义查询已执行，攻略内容完整 |
 | 原始文本 | `prop=revisions&rvprop=content` | ✅ 可用 | wikitext，含模板噪音，作 parse 失败回退 |
-| 摘要 | `prop=extracts` | ❌ 不可用 | 未安装 TextExtracts 扩展 |
-| 语义查询 | `action=ask` | ❌ 不可用 | SMW ask API 未开放 |
-| 列表 | `list=categorymembers` | ⚠️ 风控 | 返回验证码 HTML，禁止使用 |
+| 摘要 | `prop=extracts` | ❌ 不可用 | 未安装 TextExtracts 扩展；REST /rest.php 亦未开放 |
+| 语义查询 | `action=ask` | ❌ 不可用 | SMW ask API 未开放；但聚合页渲染结果含等效结构化数据 |
+| 列表 | `list=categorymembers` | ✅ 可用 | **带完整浏览器 UA + Referer 即正常**；裸 UA 高频会风控 |
 | 写操作 | writeapi | ❌ 不可用 | 只读，无影响 |
 
+**风控实测结论（2026-08）：**
+- categorymembers 裸 UA 连续 10 次请求，第 5 次起触发验证码页（6/10 失败）
+- 同一端点带 B 站 Cookie（SESSDATA 等），连续 10 次 0 失败
+- 结论：Cookie 显著降低风控；client 统一带 Referer + 完整浏览器 UA
+
 **页面规律：** 配队攻略页命名 `<角色名>-<队伍名>`（如"多萝西-基础配队"、
-"多萝西-狙爆队"），分类 `[配队攻略]`、`[乘员]`。opensearch 搜角色名即可命中。
+"多萝西-狙爆队"），分类 `[配队攻略]`、`[乘员]`（253 角色）。
 
 ## 3. 架构
 
@@ -150,8 +156,10 @@ detailed_description：按用户提问自动检索 wiki 并返回攻略内容。
 | 站点改版/接口变更 | 所有端点集中在 client.py，改一处 |
 | LLM 误用工具 | description 写明适用场景与参数约束 |
 
-## 9. 二期候选（本期不做）
+## 9. 二期候选（v1.1 已落地，后续可深化）
 
-- 配队攻略全量索引缓存（定期拉取，本地匹配"角色→攻略页"）
-- 角色图鉴查询（技能/属性结构化返回）
-- 多 wiki 支持（base_url 可配置，天然支持）
+- ✅ 配队攻略全量索引缓存（parse 聚合页 → 队伍卡片 → 本地 JSON，角色→配队反查）
+- ✅ 角色图鉴索引（categorymembers 分类:乘员 → 253 角色，同音字归一）
+- 🔜 技能/装备结构化解析（角色页 data 属性提取）
+- 🔜 多 wiki 支持（base_url 可配置，天然支持）
+- 🔜 自动配队码解析（页面内 base64 配队码还原成阵容）

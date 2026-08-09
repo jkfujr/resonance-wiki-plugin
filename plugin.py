@@ -2,17 +2,26 @@
 
 提供 ``resonance_wiki_lookup`` Tool，供 LLM 根据群友提问自动检索
 雷索纳斯BWIKI（wiki.biligame.com/resonance）的配队、角色、装备等攻略内容。
+
+v1.1 增强：
+- B 站 Cookie 支持（显著降低 BWIKI 风控）
+- 本地索引（配队攻略 + 角色列表），角色 → 可配队队伍反向查询
+- WebUI 首页状态卡片
 """
 
 from __future__ import annotations
 
+import asyncio
+import time
+from pathlib import Path
 from typing import Any
 
-from maibot_sdk import MaiBotPlugin, Tool
+from maibot_sdk import HomeCard, MaiBotPlugin, Tool
 from maibot_sdk.types import ToolParameterInfo, ToolParamType
 
 from .client import ResonanceWikiClient
 from .config import ResonanceWikiPluginConfig
+from .indexer import TeamIndex, build_team_index, load_index, save_index
 from .models import WikiLookupResult
 from .services.query_service import ResonanceQueryService
 
@@ -22,19 +31,44 @@ class ResonanceWikiPlugin(MaiBotPlugin):
 
     config_model = ResonanceWikiPluginConfig
 
+    def __init__(self) -> None:
+        self._team_index: TeamIndex | None = None
+        self._index_path: Path | None = None
+        self._index_refreshing = False
+
     # ===== 生命周期 =====
 
     async def on_load(self) -> None:
         cfg = self.config
         self.ctx.logger.info(
             "resonance_wiki_plugin v%s 已加载 (timeout=%ds, cache_ttl=%ds, "
-            "max_candidates=%d, max_chars=%d)",
+            "cookie=%s, index=%s, max_candidates=%d, max_chars=%d)",
             cfg.plugin.version,
             cfg.network.timeout_seconds,
             cfg.cache.ttl_seconds,
+            "已配置" if cfg.auth.cookie_string else "未配置",
+            "enabled" if cfg.index.enabled else "disabled",
             cfg.result.max_candidates,
             cfg.result.max_chars,
         )
+
+        # 数据目录（SDK 2.6+：ctx.paths.data_dir 为插件专属持久化目录）
+        try:
+            data_dir = Path(self.ctx.paths.data_dir)
+        except Exception:  # noqa: BLE001 测试环境无 ctx 时兜底
+            data_dir = None
+        if data_dir is not None:
+            self._index_path = data_dir / "team_index.json"
+            if cfg.index.enabled:
+                idx = load_index(self._index_path)
+                if idx is not None and self._index_fresh(idx):
+                    self._team_index = idx
+                    self.ctx.logger.info(
+                        "本地索引已加载: 队伍%d 角色%d", len(idx.teams), len(idx.characters)
+                    )
+                elif idx is not None:
+                    self.ctx.logger.info("本地索引过期，后台刷新中…")
+                    asyncio.create_task(self._refresh_index())
 
     async def on_unload(self) -> None:
         self.ctx.logger.info("resonance_wiki_plugin 已卸载")
@@ -42,22 +76,70 @@ class ResonanceWikiPlugin(MaiBotPlugin):
     async def on_config_update(self, scope: str, config_data: dict[str, Any], version: str) -> None:
         del config_data
         self.ctx.logger.info("配置更新事件: scope=%s version=%s", scope, version)
+        if scope == "self" and self.config.index.enabled:
+            asyncio.create_task(self._refresh_index())
+
+    # ===== 索引 =====
+
+    def _index_fresh(self, idx: TeamIndex) -> bool:
+        return bool(idx.built_at) and (
+            time.time() - idx.built_at < self.config.index.refresh_hours * 3600
+        )
+
+    def _build_client(self) -> ResonanceWikiClient:
+        cfg = self.config
+        return ResonanceWikiClient(
+            base_url=cfg.api.base_url,
+            article_base_url=cfg.api.article_base_url,
+            user_agent=cfg.api.user_agent,
+            timeout_seconds=cfg.network.timeout_seconds,
+            cookie_string=cfg.auth.cookie_string,
+            referer=cfg.api.referer,
+        )
+
+    async def _ensure_index(self) -> None:
+        """确保索引可用（新鲜 / 已构建 / 构建失败则静默）。
+
+        首次查询会触发一次构建（约 1~2 次 API 请求），之后走本地索引。
+        """
+
+        if not self.config.index.enabled or self._index_refreshing:
+            return
+        if self._team_index is not None and self._index_fresh(self._team_index):
+            return
+        self._index_refreshing = True
+        try:
+            index = await build_team_index(self._build_client())
+            if index.teams or index.characters:
+                self._team_index = index
+                if self._index_path is not None:
+                    save_index(index, self._index_path)
+                self.ctx.logger.info(
+                    "本地索引已更新: 队伍%d 角色%d", len(index.teams), len(index.characters)
+                )
+            else:
+                self.ctx.logger.warning("本地索引构建结果为空，本次查询走 API 兜底")
+        except Exception as exc:  # noqa: BLE001
+            self.ctx.logger.warning("本地索引构建失败: %s", exc)
+        finally:
+            self._index_refreshing = False
+
+    async def _refresh_index(self) -> None:
+        """强制刷新索引（on_load 过期 / 配置热更新时调用）。"""
+
+        await self._ensure_index()
 
     # ===== 内部辅助 =====
 
     def _build_service(self) -> ResonanceQueryService:
         cfg = self.config
-        client = ResonanceWikiClient(
-            base_url=cfg.api.base_url,
-            article_base_url=cfg.api.article_base_url,
-            user_agent=cfg.api.user_agent,
-            timeout_seconds=cfg.network.timeout_seconds,
-        )
+        client = self._build_client()
         return ResonanceQueryService(
             client=client,
             prefer_exact_title=cfg.tool.prefer_exact_title,
             cache_ttl_seconds=cfg.cache.ttl_seconds,
             max_chars=cfg.result.max_chars,
+            team_index=self._team_index,
         )
 
     @staticmethod
@@ -93,6 +175,34 @@ class ResonanceWikiPlugin(MaiBotPlugin):
 
         return result.message or "雷索纳斯WIKI查询暂时不可用。"
 
+    # ===== HomeCard: WebUI 首页状态卡片 =====
+
+    @HomeCard(
+        "resonance_wiki_status",
+        title="雷索纳斯WIKI查询",
+        description="BWIKI 攻略检索插件：配队/角色/装备查询状态",
+        content=[
+            {
+                "type": "markdown",
+                "content": "群友问\"XX怎么配队\"时自动检索 [雷索纳斯BWIKI](https://wiki.biligame.com/resonance/) 攻略。",
+            },
+            {
+                "type": "actions",
+                "actions": [
+                    {"label": "打开配置", "url": "/plugin-config?plugin=jkfujr.resonance-wiki-plugin"},
+                ],
+            },
+        ],
+        link_url="/plugin-config?plugin=jkfujr.resonance-wiki-plugin",
+        link_label="插件配置",
+        width="medium",
+        order=130,
+    )
+    async def home_card_status(self) -> None:
+        """声明首页状态卡片。"""
+
+        return None
+
     # ===== Tool: resonance_wiki_lookup =====
 
     @Tool(
@@ -102,6 +212,7 @@ class ResonanceWikiPlugin(MaiBotPlugin):
         detailed_description=(
             "按用户提问自动检索雷索纳斯BWIKI并返回攻略内容。适用于："
             "角色怎么配队/组队、角色介绍、装备与词条推荐等游戏攻略问题。"
+            "优先使用本地索引定位角色可用的全部配队队伍，再取攻略正文。"
             "参数说明：\n"
             "- query：string，必填。查询关键词、角色名或自然语言问句"
             "（如\"多萝西怎么配队\"\"生驹配队\"\"配队攻略\"）。\n"
@@ -159,6 +270,9 @@ class ResonanceWikiPlugin(MaiBotPlugin):
             resolved_max_candidates = default_max_candidates
         if resolved_max_candidates <= 0:
             resolved_max_candidates = default_max_candidates
+
+        # 首次查询顺带确保索引可用（构建失败不影响查询）
+        await self._ensure_index()
 
         service = self._build_service()
         try:
