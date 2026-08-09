@@ -1,0 +1,43 @@
+{
+  "manifest_version": 2,
+  "id": "jkfujr.resonance-wiki-plugin",
+  "version": "1.0.0",
+  "name": "雷索纳斯WIKI查询插件",
+  "description": "为麦麦提供雷索纳斯BWIKI查询：根据群友提问自动检索角色、配队、装备等攻略内容并返回，让 LLM 基于 wiki 攻略作答。",
+  "author": {
+    "name": "jk",
+    "url": "https://github.com/jkfujr"
+  },
+  "license": "MIT",
+  "urls": {
+    "repository": "https://github.com/jkfujr/resonance-wiki-plugin",
+    "homepage": "https://github.com/jkfujr/resonance-wiki-plugin",
+    "documentation": "https://github.com/jkfujr/resonance-wiki-plugin#readme",
+    "issues": "https://github.com/jkfujr/resonance-wiki-plugin/issues"
+  },
+  "host_application": {
+    "min_version": "1.0.0",
+    "max_version": "1.99.99"
+  },
+  "sdk": {
+    "min_version": "2.0.0",
+    "max_version": "2.99.99"
+  },
+  "dependencies": [
+    {
+      "type": "python_package",
+      "name": "aiohttp",
+      "version_spec": ">=3.8.0"
+    }
+  ],
+  "plugin_type": "tool",
+  "capabilities": [
+    "llm.tool"
+  ],
+  "i18n": {
+    "default_locale": "zh-CN",
+    "supported_locales": [
+      "zh-CN"
+    ]
+  }
+}

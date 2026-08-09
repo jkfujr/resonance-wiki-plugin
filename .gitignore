@@ -1,0 +1,14 @@
+# 运行时配置由 Runner 生成，不入库
+/config.toml
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 工具
+.idea/
+.vscode/
+.DS_Store
