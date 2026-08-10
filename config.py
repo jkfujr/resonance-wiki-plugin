@@ -4,6 +4,8 @@
 Runner 首次加载插件时根据 config_model 生成 config.toml，并在 WebUI 中展示。
 """
 
+from typing import Literal
+
 from maibot_sdk import Field, PluginConfigBase
 
 DEFAULT_API_BASE_URL = "https://wiki.biligame.com/resonance/api.php"
@@ -22,8 +24,8 @@ class PluginSection(PluginConfigBase):
     __ui_order__ = 0
 
     name: str = Field(default="resonance_wiki_plugin", description="插件名称")
-    version: str = Field(default="1.1.0", description="插件版本")
-    config_version: str = Field(default="1.1.0", description="配置版本(Runner 用于兼容性校验)")
+    version: str = Field(default="1.2.0", description="插件版本")
+    config_version: str = Field(default="1.2.0", description="配置版本(Runner 用于兼容性校验)")
     enabled: bool = Field(default=True, description="是否启用插件")
 
 
@@ -72,7 +74,10 @@ class AuthSection(PluginConfigBase):
     cookie_string: str = Field(
         default="",
         description="B站登录 Cookie（SESSDATA 等完整 Cookie 串），显著降低 BWIKI 风控；留空则匿名访问",
-        json_schema_extra={"placeholder": "SESSDATA=...; bili_jct=...; DedeUserID=..."},
+        json_schema_extra={
+            "input_type": "password",
+            "placeholder": "SESSDATA=...; bili_jct=...; DedeUserID=...",
+        },
     )
 
 
@@ -83,9 +88,9 @@ class SearchSection(PluginConfigBase):
     __ui_icon__ = "search"
     __ui_order__ = 4
 
-    fallback_opensearch: bool = Field(
+    fallback_fulltext_search: bool = Field(
         default=True,
-        description="搜索失败时回退全文搜索接口",
+        description="标题搜索无结果或失败时回退全文搜索接口",
     )
 
 
@@ -139,6 +144,10 @@ class ToolSection(PluginConfigBase):
     prefer_exact_title: bool = Field(
         default=True,
         description="是否优先精确标题匹配；关闭后只要有候选即返回候选列表",
+    )
+    team_result_mode: Literal["candidates", "summary"] = Field(
+        default="candidates",
+        description="配队索引多结果模式：返回候选列表，或仅在唯一最高匹配时返回正文",
     )
 
 

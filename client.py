@@ -1,36 +1,21 @@
-"""resonance_wiki_plugin MediaWiki API 客户端。
-
-基于 MediaWiki Action API（https://wiki.biligame.com/resonance/api.php）。
-
-实测结论（2026-08）：
-- opensearch 可用：搜角色名即可命中全部相关配队页面
-- action=parse 可用：返回渲染后 HTML，模板/语义查询已执行，攻略内容完整
-- prop=extracts 不可用：该 wiki 未安装 TextExtracts 扩展，必须改用 parse
-- list=categorymembers 等列表端点触发 BWIKI 风控，禁止使用
-"""
+"""雷索纳斯 BWIKI MediaWiki API 客户端。"""
 
 from __future__ import annotations
 
+import asyncio
 import html
 import re
 from html.parser import HTMLParser
 from typing import Any
+from urllib.parse import quote
 
 import aiohttp
 
 from .models import WikiCandidate, WikiPageContent
 
-# parse 渲染后页面中的噪音标记，命中时整块删除
-_NOISE_PATTERNS = (
-    re.compile(r'<div[^>]*id="bread-edit".*?</div>', re.S),
-    re.compile(r'<div[^>]*class="[^"]*bread-edit[^"]*".*?</div>', re.S),
-    re.compile(r'<sup[^>]*>.*?</sup>', re.S),
-    re.compile(r'MediaWiki:\w+', re.S),
-    re.compile(r'如果是第一次来.*?</div>', re.S),
-)
-
-# 超长无空格串（自动配队码、base64 等），清洗时截断，避免撑爆输出
-_LONG_RUN_RE = re.compile(r'[A-Za-z0-9+/=]{80,}')
+_RETRYABLE_STATUS = {429, 502, 503, 504}
+_RETRY_DELAYS = (0.15, 0.3)
+_LONG_RUN_RE = re.compile(r"[A-Za-z0-9+/=]{80,}")
 
 
 class WikiApiError(RuntimeError):
@@ -38,83 +23,113 @@ class WikiApiError(RuntimeError):
 
 
 def _build_page_url(title: str, article_base_url: str) -> str:
-    return f"{article_base_url}{title}"
+    """构造经过编码的词条链接。"""
+
+    return f"{article_base_url.rstrip('/')}/{quote(title, safe='')}"
 
 
 def _clean_search_snippet(snippet: Any) -> str:
-    text = str(snippet or "")
-    text = re.sub(r"<[^>]+>", "", text)
+    text = re.sub(r"<[^>]+>", "", str(snippet or ""))
     return html.unescape(text).strip()
 
 
 class _TextExtractor(HTMLParser):
-    """把渲染后 HTML 转为紧凑纯文本。
-
-    规则：
-    - script/style 内容丢弃
-    - table 单元格用 " | " 连接，行之间换行（保留评分表信息）
-    - 块级元素/换行标签 → 换行
-    """
+    """把渲染后 HTML 转为紧凑纯文本，并在解析阶段跳过噪音块。"""
 
     _BLOCK_TAGS = {
-        "div", "p", "br", "li", "ul", "ol", "tr", "table", "h1", "h2",
-        "h3", "h4", "h5", "h6", "blockquote", "section", "article",
+        "article",
+        "blockquote",
+        "br",
+        "div",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "li",
+        "ol",
+        "p",
+        "section",
+        "table",
+        "tr",
+        "ul",
     }
-    _SKIP_TAGS = {"script", "style", "noscript", "template"}
+    _SKIP_TAGS = {"noscript", "script", "style", "sup", "template"}
+    _VOID_TAGS = {
+        "area",
+        "base",
+        "br",
+        "col",
+        "embed",
+        "hr",
+        "img",
+        "input",
+        "link",
+        "meta",
+        "param",
+        "source",
+        "track",
+        "wbr",
+    }
     _CELL_TAGS = {"td", "th"}
+    _NOISE_MARKERS = {
+        "bili-notice",
+        "bread-edit",
+        "mw-editsection",
+    }
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self._parts: list[str] = []
         self._skip_depth = 0
-        self._in_table = False
-        self._row_started = False
-        self._cell_started = False
+        self._cell_count = 0
 
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:  # noqa: ARG002
-        if tag in self._SKIP_TAGS:
-            self._skip_depth += 1
+    @classmethod
+    def _is_noise_block(cls, attrs: list[tuple[str, str | None]]) -> bool:
+        attributes = {name: value or "" for name, value in attrs}
+        class_names = attributes.get("class", "").split()
+        element_id = attributes.get("id", "")
+        return any(
+            marker in element_id or any(marker in class_name for class_name in class_names)
+            for marker in cls._NOISE_MARKERS
+        )
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self._skip_depth:
+            if tag not in self._VOID_TAGS:
+                self._skip_depth += 1
             return
-        if tag == "table":
-            self._in_table = True
-            self._row_started = False
-            self._newline()
+        if tag in self._SKIP_TAGS or self._is_noise_block(attrs):
+            self._skip_depth = 1
             return
         if tag == "tr":
             self._newline()
-            self._row_started = False
+            self._cell_count = 0
             return
         if tag in self._CELL_TAGS:
-            if self._cell_started:
+            if self._cell_count:
                 self._append(" | ")
-            self._cell_started = True
+            self._cell_count += 1
             return
         if tag in self._BLOCK_TAGS:
             self._newline()
-            return
 
     def handle_endtag(self, tag: str) -> None:
-        if tag in self._SKIP_TAGS:
-            self._skip_depth = max(0, self._skip_depth - 1)
-            return
-        if tag == "table":
-            self._newline()
-            self._in_table = False
-            self._cell_started = False
+        if self._skip_depth:
+            self._skip_depth -= 1
             return
         if tag == "tr":
             self._newline()
-            self._row_started = False
-            self._cell_started = False
+            self._cell_count = 0
             return
-        # td/th 结束不重置 _cell_started，保证同一行内下一个单元格能加上 " | " 分隔符
         if tag in self._CELL_TAGS:
             return
         if tag in self._BLOCK_TAGS:
             self._newline()
 
     def handle_data(self, data: str) -> None:
-        if self._skip_depth > 0:
+        if self._skip_depth:
             return
         text = data.strip()
         if text:
@@ -134,71 +149,50 @@ class _TextExtractor(HTMLParser):
 def clean_rendered_html(raw_html: str) -> str:
     """清洗 parse 渲染后的 HTML 为紧凑纯文本。"""
 
-    cleaned = raw_html
-    for pattern in _NOISE_PATTERNS:
-        cleaned = pattern.sub(" ", cleaned)
-
     extractor = _TextExtractor()
     try:
-        extractor.feed(cleaned)
+        extractor.feed(raw_html)
         text = extractor.get_text()
-    except Exception:  # noqa: BLE001 解析异常时退化为正则粗清洗
-        text = re.sub(r"<[^>]+>", " ", cleaned)
-        text = html.unescape(text)
+    except Exception:  # noqa: BLE001 HTMLParser 极端输入的最终退化路径
+        text = html.unescape(re.sub(r"<[^>]+>", " ", raw_html))
 
-    # 压缩空白：每行 trim、删除多余空行
-    lines: list[str] = []
-    for line in text.splitlines():
-        line = " ".join(line.split())
-        if line:
-            lines.append(line)
-    text = "\n".join(lines)
+    lines = [" ".join(line.split()) for line in text.splitlines()]
+    text = "\n".join(line for line in lines if line)
 
-    # 删除面包屑行（"首页 > 配队攻略 > …"）与 BWIKI 时效公告行
     text = re.sub(r"(?m)^\s*首页\s*>.*$", "", text)
     text = re.sub(r"(?m)^.*本文上次更新.*$", "", text)
     text = re.sub(r"(?m)^.*请注意时效性.*$", "", text)
-    # 删除 ResourceLoader 资源引用残留（"CardSelectTr.js" 等）
+    text = re.sub(r"(?m)^.*如果是第一次来.*$", "", text)
+    text = re.sub(r"(?m)^.*MediaWiki:\w+.*$", "", text)
     text = re.sub(r"(?m)^.*[A-Za-z0-9_-]+\.js.*$", "", text)
     text = re.sub(r"(?m)^.*ResourceLoader.*$", "", text)
-
-    # 截断超长无空格串（自动配队码等）
-    text = _LONG_RUN_RE.sub(lambda m: m.group(0)[:40] + "…", text)
-
-    # 折叠表格空单元格产生的连续分隔符（"A | | | B" → "A | B"）
+    text = _LONG_RUN_RE.sub(lambda match: match.group(0)[:40] + "…", text)
     text = re.sub(r"(?m)\|(?:\s*\|)+", "|", text)
     text = re.sub(r"(?m)^\s*\|\s*|\s*\|\s*$", " ", text)
-
-    # 删除残留模板语法
     text = re.sub(r"\{\{[^}]*\}\}", "", text)
     text = re.sub(r"\[\[[^\]]*\]\]", "", text)
-
-    lines = [ln for ln in text.splitlines() if ln.strip()]
-    return "\n".join(lines).strip()
+    return "\n".join(line for line in text.splitlines() if line.strip()).strip()
 
 
 def clean_wikitext(raw: str) -> str:
-    """清洗 wikitext（prop=revisions 回退路径）：粗提取可读文本。"""
+    """清洗 wikitext 回退内容。"""
 
-    # 文件/分类/注释行先删（含 [[File:/[[Category: 前缀）
     text = re.sub(r"(?m)^\s*(?:\[\[(?:File|文件|Category|分类):|<!--).*$", "", raw)
-    # 去掉模板调用（保留简单模板名）
     text = re.sub(r"\{\{[^{}]*\}\}", "", text)
-    # 链接 [[A|B]] → B
     text = re.sub(r"\[\[(?:[^\]|]*\|)?([^\]]*)\]\]", r"\1", text)
-    text = re.sub(r"<[^>]+>", " ", text)
-    text = html.unescape(text)
-    lines = [" ".join(ln.split()) for ln in text.splitlines()]
-    lines = [ln for ln in lines if ln]
-    return "\n".join(lines).strip()
+    text = html.unescape(re.sub(r"<[^>]+>", " ", text))
+    lines = [" ".join(line.split()) for line in text.splitlines()]
+    return "\n".join(line for line in lines if line).strip()
 
 
 def parse_opensearch_payload(payload: list[Any]) -> list[WikiCandidate]:
-    """解析 opensearch 返回：["query", [titles], [descs], [urls]]。"""
+    """解析 opensearch 返回值。"""
 
     if not isinstance(payload, list) or len(payload) < 4:
         return []
     titles, descriptions, urls = payload[1], payload[2], payload[3]
+    if not isinstance(titles, list) or not isinstance(descriptions, list) or not isinstance(urls, list):
+        return []
     candidates: list[WikiCandidate] = []
     for index, title in enumerate(titles):
         if not isinstance(title, str) or not title.strip():
@@ -215,13 +209,16 @@ def parse_opensearch_payload(payload: list[Any]) -> list[WikiCandidate]:
     return candidates
 
 
-def parse_generator_search_payload(payload: dict[str, Any]) -> list[WikiCandidate]:
-    """解析 generator=search 返回（formatversion=2 的 pages 数组）。
+def parse_generator_search_payload(
+    payload: dict[str, Any],
+    article_base_url: str = "https://wiki.biligame.com/resonance/",
+) -> list[WikiCandidate]:
+    """解析 generator=search 返回值。"""
 
-    该 wiki 未安装 TextExtracts，无摘要字段，仅取标题与链接。
-    """
-
-    pages = payload.get("query", {}).get("pages", [])
+    query = payload.get("query")
+    pages = query.get("pages", []) if isinstance(query, dict) else []
+    if not isinstance(pages, list):
+        return []
     candidates: list[WikiCandidate] = []
     for page in pages:
         if not isinstance(page, dict):
@@ -232,7 +229,7 @@ def parse_generator_search_payload(payload: dict[str, Any]) -> list[WikiCandidat
         candidates.append(
             WikiCandidate(
                 title=title,
-                url=str(page.get("fullurl", "") or _build_page_url(title, "https://wiki.biligame.com/resonance/")),
+                url=str(page.get("fullurl", "") or _build_page_url(title, article_base_url)),
                 description="",
             )
         )
@@ -240,13 +237,7 @@ def parse_generator_search_payload(payload: dict[str, Any]) -> list[WikiCandidat
 
 
 class ResonanceWikiClient:
-    """雷索纳斯 BWIKI MediaWiki Action API 客户端。
-
-    风控注意（实测 2026-08）：
-    - 列表类端点（categorymembers）对裸 UA 高频请求会返回验证码页
-    - 带 B 站 Cookie（SESSDATA 等）后连续请求显著稳定
-    - 统一带上 Referer + 完整浏览器 UA
-    """
+    """复用单个 ``aiohttp.ClientSession`` 的 MediaWiki 客户端。"""
 
     def __init__(
         self,
@@ -263,54 +254,97 @@ class ResonanceWikiClient:
         self.timeout_seconds = timeout_seconds
         self.cookie_string = (cookie_string or "").strip()
         self.referer = referer or article_base_url
+        self._session: aiohttp.ClientSession | None = None
 
     def _build_headers(self) -> dict[str, str]:
-        headers = {
-            "User-Agent": self.user_agent,
-            "Referer": self.referer,
-        }
+        headers = {"User-Agent": self.user_agent, "Referer": self.referer}
         if self.cookie_string:
             headers["Cookie"] = self.cookie_string
         return headers
 
-    async def _request_json(self, params: dict[str, str]) -> Any:
+    async def start(self) -> None:
+        """创建客户端会话。重复调用不会创建第二个连接池。"""
+
+        if self._session is not None and not self._session.closed:
+            return
         timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(
-                self.base_url, params=params, headers=self._build_headers()
-            ) as response:
-                if response.status != 200:
-                    raise WikiApiError(f"HTTP {response.status}")
-                payload = await response.json()
+        self._session = aiohttp.ClientSession(timeout=timeout, headers=self._build_headers())
+
+    async def close(self) -> None:
+        """关闭客户端会话。"""
+
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
+        self._session = None
+
+    @staticmethod
+    def _response_error(operation: str, status: int, payload: Any) -> WikiApiError:
+        message = f"{operation}失败: HTTP {status}"
         if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
             error = payload["error"]
             code = str(error.get("code", "unknown"))
             info = str(error.get("info", "未知错误"))
-            raise WikiApiError(f"{code}: {info}")
-        return payload
+            message += f"，MediaWiki {code}: {info}"
+        return WikiApiError(message)
+
+    async def _request_json(self, operation: str, params: dict[str, str]) -> Any:
+        session = self._session
+        if session is None or session.closed:
+            raise WikiApiError(f"{operation}失败: HTTP 客户端尚未启动")
+
+        attempt = 0
+        while True:
+            try:
+                async with session.get(self.base_url, params=params) as response:
+                    status = response.status
+                    try:
+                        payload = await response.json(content_type=None)
+                    except (aiohttp.ContentTypeError, ValueError) as exc:
+                        error = WikiApiError(f"{operation}失败: HTTP {status}，响应不是有效 JSON")
+                        if status in _RETRYABLE_STATUS and attempt < len(_RETRY_DELAYS):
+                            await asyncio.sleep(_RETRY_DELAYS[attempt])
+                            attempt += 1
+                            continue
+                        raise error from exc
+
+                    if status != 200:
+                        error = self._response_error(operation, status, payload)
+                        if status in _RETRYABLE_STATUS and attempt < len(_RETRY_DELAYS):
+                            await asyncio.sleep(_RETRY_DELAYS[attempt])
+                            attempt += 1
+                            continue
+                        raise error
+
+                    if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
+                        raise self._response_error(operation, status, payload)
+                    return payload
+            except WikiApiError:
+                raise
+            except (TimeoutError, aiohttp.ClientConnectionError) as exc:
+                if attempt < len(_RETRY_DELAYS):
+                    await asyncio.sleep(_RETRY_DELAYS[attempt])
+                    attempt += 1
+                    continue
+                raise WikiApiError(f"{operation}失败: 连接或请求超时，已重试 {attempt} 次") from exc
+            except aiohttp.ClientError as exc:
+                raise WikiApiError(f"{operation}失败: {type(exc).__name__}: {exc}") from exc
 
     async def opensearch(self, query: str, limit: int = 5) -> list[WikiCandidate]:
-        """站点搜索（标题前缀匹配）。实测最稳定，搜角色名即可命中配队页。"""
-
         payload = await self._request_json(
+            "标题搜索",
             {
                 "action": "opensearch",
                 "search": query,
                 "limit": str(limit),
                 "namespace": "0",
                 "format": "json",
-            }
+            },
         )
         return parse_opensearch_payload(payload)
 
     async def search(self, query: str, limit: int = 5) -> list[WikiCandidate]:
-        """全文搜索（generator=search），可命中标题中间词。
-
-        如"达斯汀"命中"配队推荐-达斯汀（那由他）队伍-洗牌核爆队"。
-        该 wiki 无 extracts，仅返回标题与链接。
-        """
-
         payload = await self._request_json(
+            "全文搜索",
             {
                 "action": "query",
                 "generator": "search",
@@ -321,47 +355,49 @@ class ResonanceWikiClient:
                 "inprop": "url",
                 "format": "json",
                 "formatversion": "2",
-            }
+            },
         )
-        return parse_generator_search_payload(payload)
+        return parse_generator_search_payload(payload, self.article_base_url)
 
     async def fetch_page_content(self, title: str) -> WikiPageContent:
-        """获取页面内容。
-
-        主路径：action=parse 渲染后 HTML → 清洗为纯文本（模板已展开）。
-        回退：prop=revisions 拿 wikitext → 粗清洗。
-        """
+        """优先读取渲染 HTML，失败后仅回退一次 wikitext。"""
 
         url = _build_page_url(title, self.article_base_url)
-
+        html_error: WikiApiError
         try:
             payload = await self._request_json(
+                f"读取词条“{title}”渲染内容",
                 {
                     "action": "parse",
                     "page": title,
                     "prop": "text",
                     "format": "json",
                     "formatversion": "2",
-                }
+                },
             )
-            parse = payload.get("parse", {})
-            raw_html = parse.get("text")
+            parse = payload.get("parse", {}) if isinstance(payload, dict) else {}
+            raw_html = parse.get("text") if isinstance(parse, dict) else None
             if isinstance(raw_html, dict):
                 raw_html = raw_html.get("*", "")
-            if isinstance(raw_html, str) and raw_html.strip():
-                page_id = parse.get("pageid")
-                return WikiPageContent(
-                    title=str(parse.get("title") or title),
-                    text=clean_rendered_html(raw_html),
-                    url=url,
-                    page_id=int(page_id) if page_id is not None else None,
-                )
-        except (WikiApiError, TimeoutError, ValueError):
-            pass
+            if not isinstance(raw_html, str) or not raw_html.strip():
+                raise WikiApiError(f"读取词条“{title}”渲染内容失败: parse 返回空内容")
+            cleaned = clean_rendered_html(raw_html)
+            if not cleaned:
+                raise WikiApiError(f"读取词条“{title}”渲染内容失败: 清洗后内容为空")
+            raw_page_id = parse.get("pageid")
+            page_id = int(raw_page_id) if raw_page_id is not None else None
+            return WikiPageContent(
+                title=str(parse.get("title") or title),
+                text=cleaned,
+                url=url,
+                page_id=page_id,
+            )
+        except (WikiApiError, TypeError, ValueError) as exc:
+            html_error = exc if isinstance(exc, WikiApiError) else WikiApiError(str(exc))
 
-        # 回退：wikitext
         try:
             payload = await self._request_json(
+                f"读取词条“{title}”原始内容",
                 {
                     "action": "query",
                     "prop": "revisions",
@@ -370,74 +406,53 @@ class ResonanceWikiClient:
                     "titles": title,
                     "format": "json",
                     "formatversion": "2",
-                }
+                },
             )
-            pages = payload.get("query", {}).get("pages", [])
-            if pages:
-                page = pages[0]
-                revisions = page.get("revisions", [])
-                content = ""
-                if revisions:
-                    slots = revisions[0].get("slots", {})
-                    content = slots.get("main", {}).get("content", "")
-                if isinstance(content, str) and content.strip():
-                    return WikiPageContent(
-                        title=str(page.get("title") or title),
-                        text=clean_wikitext(content),
-                        url=url,
-                        page_id=page.get("pageid"),
-                    )
-        except (WikiApiError, TimeoutError, ValueError):
-            pass
-
-        raise WikiApiError(f"无法获取页面内容: {title}")
+            query = payload.get("query", {}) if isinstance(payload, dict) else {}
+            pages = query.get("pages", []) if isinstance(query, dict) else []
+            page = pages[0] if isinstance(pages, list) and pages and isinstance(pages[0], dict) else {}
+            revisions = page.get("revisions", [])
+            revision = revisions[0] if isinstance(revisions, list) and revisions else {}
+            slots = revision.get("slots", {}) if isinstance(revision, dict) else {}
+            main_slot = slots.get("main", {}) if isinstance(slots, dict) else {}
+            content = main_slot.get("content", "") if isinstance(main_slot, dict) else ""
+            if not isinstance(content, str) or not content.strip():
+                raise WikiApiError(f"读取词条“{title}”原始内容失败: revisions 返回空内容")
+            cleaned = clean_wikitext(content)
+            if not cleaned:
+                raise WikiApiError(f"读取词条“{title}”原始内容失败: 清洗后内容为空")
+            raw_page_id = page.get("pageid")
+            page_id = int(raw_page_id) if raw_page_id is not None else None
+            return WikiPageContent(
+                title=str(page.get("title") or title),
+                text=cleaned,
+                url=url,
+                page_id=page_id,
+            )
+        except (WikiApiError, TypeError, ValueError) as exc:
+            wiki_error = exc if isinstance(exc, WikiApiError) else WikiApiError(str(exc))
+            raise WikiApiError(
+                f"无法获取词条“{title}”：渲染内容路径失败（{html_error}）；"
+                f"原始内容路径失败（{wiki_error}）"
+            ) from exc
 
     async def fetch_rendered_html(self, title: str) -> str:
-        """获取页面渲染后 HTML（action=parse，不清洗），供索引构建使用。"""
+        """获取页面渲染后 HTML，供索引构建使用。"""
 
         payload = await self._request_json(
+            f"读取索引页“{title}”",
             {
                 "action": "parse",
                 "page": title,
                 "prop": "text",
                 "format": "json",
                 "formatversion": "2",
-            }
+            },
         )
-        raw_html = payload.get("parse", {}).get("text")
+        parse = payload.get("parse", {}) if isinstance(payload, dict) else {}
+        raw_html = parse.get("text") if isinstance(parse, dict) else None
         if isinstance(raw_html, dict):
             raw_html = raw_html.get("*", "")
         if not isinstance(raw_html, str) or not raw_html.strip():
-            raise WikiApiError(f"parse 返回空内容: {title}")
+            raise WikiApiError(f"读取索引页“{title}”失败: parse 返回空内容")
         return raw_html
-
-    async def fetch_category_members(self, category: str, limit: int = 500) -> list[str]:
-        """拉取分类下全部页面标题（categorymembers）。
-
-        该端点对裸 UA 高频请求会触发风控，务必配合 Cookie + Referer 使用。
-        """
-
-        titles: list[str] = []
-        cmtitle = category if category.startswith("Category:") else f"Category:{category}"
-        params: dict[str, str] = {
-            "action": "query",
-            "list": "categorymembers",
-            "cmtitle": cmtitle,
-            "cmlimit": str(limit),
-            "format": "json",
-            "formatversion": "2",
-        }
-        while True:
-            payload = await self._request_json(params)
-            members = payload.get("query", {}).get("categorymembers", [])
-            for member in members:
-                title = str(member.get("title", "")).strip()
-                if title:
-                    titles.append(title)
-            cont = payload.get("continue")
-            if not cont:
-                break
-            for key, value in cont.items():
-                if key != "continue":
-                    params[key] = str(value)
-        return titles
